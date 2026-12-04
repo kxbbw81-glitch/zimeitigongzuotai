@@ -43,8 +43,9 @@ npm run test:demo-update  # 演示模式：伪造一条「发现新版本」事�
 
 ## CI
 
-`.github/workflows/desktop.yml`：每次推送 main，Windows 和 macOS 两个 Runner 各自构建，
-产物统一上传到仓库的 `nightly` 预发布（同名文件 `--clobber` 覆盖）。
+`.github/workflows/desktop.yml`：每次推送 main，Windows 和 macOS 两个 Runner 各自构建；
+两端成功后，由独立任务统一下载、校验并发布到 `nightly-日期-提交短SHA` 预发布。
+每个提交使用独立标签，历史安装包不覆盖；发布失败会让 Actions 明确失败，不再静默跳过。
 macOS 未签名，首次打开右键 → 打开。
 
 ## 首次启动的行为
