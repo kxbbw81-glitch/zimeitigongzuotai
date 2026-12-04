@@ -39,12 +39,14 @@
       "icon": "assets/icon.ico",
       "forceCodeSigning": false,
       "signExecutable": false,
+      "artifactName": "Shemei-Workbench-${version}-Setup.${ext}",
       "target": [
         "nsis",
         "portable"
       ]
     },
     "nsis": {
+      "artifactName": "Shemei-Workbench-${version}-Setup.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
@@ -53,10 +55,11 @@
       "language": "2052"
     },
     "portable": {
-      "artifactName": "社媒工作台-${version}-便携版.${ext}"
+      "artifactName": "Shemei-Workbench-${version}-Portable.${ext}"
     },
     "mac": {
       "icon": "assets/icon.png",
+      "artifactName": "Shemei-Workbench-${version}-${arch}.${ext}",
       "category": "public.app-category.productivity",
       "target": [
         { "target": "dmg", "arch": ["x64", "arm64"] }
