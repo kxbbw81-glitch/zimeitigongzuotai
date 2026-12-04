@@ -13,7 +13,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFile } = require('child_process');
+const zlib = require('zlib');
 
 const REPO = {
   owner: process.env.MW_REPO_OWNER || 'kxbbw81-glitch',
@@ -39,25 +39,166 @@ function copyItems(src, dest) {
   }
 }
 
-/* 用系统自带 tar 解压 tar.gz（Windows 10 1803+ / macOS 均内置）。
-   桌面壳因此不打包任何第三方运行时依赖——安装后不会出现缺模块崩溃。 */
-function extractTarGz(tgz, dest) {
-  return new Promise(function (resolve, reject) {
-    execFile('tar', ['-xzf', tgz, '-C', dest, '--strip-components=1'], {
-      windowsHide: true,
-      maxBuffer: 8 * 1024 * 1024
-    }, function (err) {
-      if (err) {
-        if (err.code === 'ENOENT') {
-          reject(new Error('系统缺少 tar 命令（Windows 10 1803 以上 / macOS 均自带）。请手动下载更新包解压，或重装最新版'));
-        } else {
-          reject(new Error('解压更新包失败：' + (err.message || err)));
-        }
-        return;
-      }
-      resolve();
-    });
-  });
+/* ============================================================
+   纯 Node 解包 tar.gz（不调用系统 tar）
+   ------------------------------------------------------------
+   为什么不用系统 tar：Windows 10/11 自带的 bsdtar 在没有控制台的子进程里
+   拿不到代码页，无法把归档里的 UTF-8 文件名转成当前 locale，于是仓库里
+   带中文的目录（分发版/）会逐条报 “Invalid empty pathname”，退出码 1，
+   整包解压被判定失败——而实际上我们只需要根目录的 index.html/css/js。
+
+   这里自己解 ustar / pax / GNU long name 三种格式：
+   · 文件名按 UTF-8 原样还原，中文路径没有任何兼容问题；
+   · 只落盘 SYNC_ITEMS 白名单内的条目，归档里其它内容（含 ../ 越界路径）
+     一律丢弃，不写任何多余文件；
+   · 不依赖外部命令，跨平台行为一致。
+   ============================================================ */
+const TAR_BLOCK = 512;
+
+/* 归档里固定的字符串字段：NUL 截断后按 UTF-8 解码 */
+function tarName(buf, off, len) {
+  const slice = buf.subarray(off, off + len);
+  const nul = slice.indexOf(0);
+  return (nul === -1 ? slice : slice.subarray(0, nul)).toString('utf8');
+}
+
+/* 数字字段：通常是八进制 ASCII，也可能是 base-256（首字节最高位为 1） */
+function tarNumber(buf, off, len) {
+  if (buf[off] & 0x80) {
+    let v = buf[off] & 0x7f;
+    for (let i = 1; i < len; i++) v = v * 256 + buf[off + i];
+    return v;
+  }
+  const s = tarName(buf, off, len).trim();
+  if (!s) return 0;
+  const n = parseInt(s, 8);
+  return isNaN(n) ? 0 : n;
+}
+
+/* pax 扩展头：一串 "<长度> <键>=<值>\n"，长度含自描述部分 */
+function parsePax(buf) {
+  const out = {};
+  let i = 0;
+  while (i < buf.length) {
+    const sp = buf.indexOf(0x20, i);
+    if (sp === -1) break;
+    const len = parseInt(buf.subarray(i, sp).toString('ascii'), 10);
+    if (!len || len <= 0 || i + len > buf.length) break;
+    const rec = buf.subarray(sp + 1, i + len - 1).toString('utf8'); // 去掉结尾 \n
+    const eq = rec.indexOf('=');
+    if (eq > 0) out[rec.slice(0, eq)] = rec.slice(eq + 1);
+    i += len;
+  }
+  return out;
+}
+
+/* 剥离顶层目录后是否属于要同步的条目 */
+function isWanted(rel) {
+  if (SYNC_ITEMS.indexOf(rel) !== -1) return true;
+  return SYNC_ITEMS.some(function (item) { return rel.indexOf(item + '/') === 0; });
+}
+
+/**
+ * 扫一遍 tar 数据，返回 { files: Map<相对路径,{dir,body}>, hasRoot: 是否存在零层条目 }
+ * @param {Buffer} data  gunzip 之后的 tar 流
+ * @param {number} strip 要剥掉的顶层目录层数
+ */
+function walkTar(data, strip) {
+  const out = new Map();
+  let off = 0;
+  let pax = null;        // 挂在下一条目上的扩展属性
+  let longName = null;   // GNU 'L' 长文件名
+  let hasRoot = false;   // 归档里有没有「直接位于最外层」的条目
+
+  while (off + TAR_BLOCK <= data.length) {
+    const hdr = data.subarray(off, off + TAR_BLOCK);
+
+    let blank = true;
+    for (let i = 0; i < TAR_BLOCK; i++) { if (hdr[i] !== 0) { blank = false; break; } }
+    if (blank) break; // 全零块 = 归档结束
+
+    /* 校验和：chksum 字段本身按 8 个空格参与累加 */
+    let sum = 0;
+    for (let i = 0; i < TAR_BLOCK; i++) sum += (i >= 148 && i < 156) ? 0x20 : hdr[i];
+    if (sum !== tarNumber(hdr, 148, 8)) throw new Error('更新包已损坏（校验和不符），请重新下载');
+
+    const type = hdr[156] === 0 ? '0' : String.fromCharCode(hdr[156]);
+    const size = tarNumber(hdr, 124, 12);
+    const bodyStart = off + TAR_BLOCK;
+    const bodyEnd = Math.min(bodyStart + size, data.length);
+    const body = data.subarray(bodyStart, bodyEnd);
+    off = bodyStart + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
+
+    if (type === 'x') { pax = parsePax(body); continue; }
+    if (type === 'g') continue; // 全局扩展头：与白名单无关，跳过
+    if (type === 'L') { longName = tarName(body, 0, body.length); continue; }
+    if (type === 'K') continue;
+
+    let name = tarName(hdr, 0, 100);
+    const prefix = tarName(hdr, 345, 155); // ustar 的 prefix 字段
+    if (prefix) name = prefix + '/' + name;
+    if (pax && pax.path) name = pax.path;
+    if (longName) name = longName;
+    const paxSize = pax && pax.size ? parseInt(pax.size, 10) : 0;
+    if (paxSize && paxSize !== size) off = bodyStart + Math.ceil(paxSize / TAR_BLOCK) * TAR_BLOCK;
+    pax = null;
+    longName = null;
+
+    let rel = name.replace(/\\/g, '/');
+    if (rel.indexOf('/') === 0) rel = rel.slice(1);
+    if (rel && rel.indexOf('/') === -1) hasRoot = true;
+    if (strip > 0) rel = rel.split('/').slice(strip).join('/');
+    if (!rel) continue;
+    if (rel.split('/').indexOf('..') !== -1) continue; // 越界路径直接丢弃
+
+    if (type === '5') {
+      /* 目录项：文件名常带结尾斜杠，归一到相对路径；不需要的目录直接略过
+         （真正落盘时父目录由文件写入自动创建） */
+      const dirRel = rel.replace(/\/+$/, '');
+      if (dirRel && isWanted(dirRel)) out.set(dirRel, { dir: true, body: null });
+      continue;
+    }
+    /* 只认普通文件；符号链接/硬链接/设备文件一律不落盘 */
+    if (type !== '0' && type !== '7') continue;
+    if (!isWanted(rel)) continue;
+
+    out.set(rel, { dir: false, body: body });
+  }
+  return { files: out, hasRoot: hasRoot };
+}
+
+/**
+ * 解包 tar.gz 到 dest（只写 SYNC_ITEMS 白名单）
+ * @param {Buffer} gz  codeload 下载的原始字节
+ * @param {string} dest 目标目录
+ */
+function extractTarGz(gz, dest) {
+  let data;
+  try {
+    data = zlib.gunzipSync(gz);
+  } catch (e) {
+    throw new Error('更新包解压失败：下载内容损坏或不完整，请重试');
+  }
+  if (!data.length) throw new Error('更新包解压失败：内容为空，请重试');
+
+  /* codeload 的归档固定是 <repo>-<sha>/ 单层，正常按 1 层剥；
+     若归档里存在「直接在最外层」的条目，说明没有包装层，按 0 层重解。 */
+  const probe = walkTar(data, 1);
+  const entries = probe.hasRoot ? walkTar(data, 0).files : probe.files;
+
+  const root = path.resolve(dest);
+  fs.mkdirSync(root, { recursive: true });
+  let files = 0;
+  for (const [rel, ent] of entries) {
+    const abs = path.resolve(root, rel);
+    if (abs !== root && abs.indexOf(root + path.sep) !== 0) continue; // 双保险
+    if (ent.dir) { fs.mkdirSync(abs, { recursive: true }); continue; }
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, ent.body);
+    files++;
+  }
+  if (!files) throw new Error('更新包里没有可用的程序文件，可能不是仓库快照');
+  return { files: files };
 }
 
 class Updater {
@@ -187,11 +328,8 @@ class Updater {
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-update-'));
     try {
-      const tgz = path.join(tmp, 'repo.tar.gz');
-      fs.writeFileSync(tgz, buf);
       const ex = path.join(tmp, 'x');
-      fs.mkdirSync(ex);
-      await extractTarGz(tgz, ex); // strip 掉 repo-sha/ 顶层目录
+      extractTarGz(buf, ex); // 内部剥掉 repo-sha/ 顶层目录
 
       for (const f of REQUIRED) {
         if (!fs.existsSync(path.join(ex, f))) throw new Error('更新包缺少关键文件：' + f);
@@ -242,4 +380,9 @@ class Updater {
   repoUrl() { return 'https://github.com/' + REPO.owner + '/' + REPO.repo; }
 }
 
-module.exports = { Updater: Updater, REPO: REPO, CHECK_INTERVAL: CHECK_INTERVAL };
+module.exports = {
+  Updater: Updater,
+  REPO: REPO,
+  CHECK_INTERVAL: CHECK_INTERVAL,
+  extractTarGz: extractTarGz // 供 scripts/test-extract.mjs 与自检复用
+};

@@ -1,7 +1,7 @@
 {
   "name": "shemei-workbench-desktop",
   "productName": "社媒工作台",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "description": "外贸社媒 + 自媒体一体化工作台 · 桌面版（Windows / macOS，支持 GitHub 热更新）",
   "license": "MIT",
@@ -13,7 +13,8 @@
     "dist:mac": "npm run sync-web && electron-builder --mac dmg --x64 --arm64",
     "dist:linux": "npm run sync-web && electron-builder --linux AppImage --x64",
     "test:updater": "npm run sync-web && electron . --test-updater",
-    "test:demo-update": "npm run sync-web && electron . --demo-update"
+    "test:demo-update": "npm run sync-web && electron . --demo-update",
+    "test:extract": "node scripts/test-extract.mjs"
   },
   "devDependencies": {
     "electron": "33.4.4",
